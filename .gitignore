@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+*.user
+
+# Local-only: personal agent instructions (contain local paths)
+CLAUDE.md
+.claude/

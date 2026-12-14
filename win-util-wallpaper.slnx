@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/WinUtilWallpaper/WinUtilWallpaper.csproj" />
+  <Project Path="tests/WinUtilWallpaper.Tests/WinUtilWallpaper.Tests.csproj" />
+</Solution>
