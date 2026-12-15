@@ -16,6 +16,8 @@ sealed class TrayApp : ApplicationContext
     readonly Settings settings = Settings.Load();
     readonly NotifyIcon tray;
     internal readonly ContextMenuStrip menu = new();
+    readonly List<Action> refresh = new(); // re-reads every checkmark after one is clicked
+    bool keepOpen;                         // the last menu click was on a checkmark
     readonly Timer clock = new() { Interval = 15_000 };
     readonly Dictionary<string, DateTime> due = new();           // monitor id -> next slideshow change
     readonly Dictionary<string, Stack<string>> history = new();  // monitor id -> earlier wallpapers
@@ -31,6 +33,7 @@ sealed class TrayApp : ApplicationContext
             ContextMenuStrip = menu,
             Visible = true,
         };
+        StayOpenOnChecks(menu);
         menu.Opening += (_, e) => { BuildMenu(); e.Cancel = false; };
         // Left click opens the same menu. NotifyIcon has no public way to do that.
         tray.MouseClick += (_, e) =>
@@ -54,6 +57,7 @@ sealed class TrayApp : ApplicationContext
     internal void BuildMenu()
     {
         menu.Items.Clear();
+        refresh.Clear();
         List<Monitor> monitors;
         try { monitors = Desktop.Monitors(); }
         catch (Exception e) { monitors = []; menu.Items.Add($"Cannot read monitors: {e.Message}").Enabled = false; }
@@ -62,30 +66,34 @@ sealed class TrayApp : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
 
         menu.Items.Add("Next wallpaper on every monitor", null, (_, _) => { foreach (var m in monitors) Advance(m, quiet: false); });
-        menu.Items.Add(Check("Pause all slideshows", settings.Paused, () => settings.Paused = !settings.Paused));
+        menu.Items.Add(Check("Pause all slideshows", () => settings.Paused, () => settings.Paused = !settings.Paused));
         menu.Items.Add("Identify monitors", null, (_, _) => Identify(monitors));
         menu.Items.Add(new ToolStripSeparator());
 
         menu.Items.Add($"Picture folder: {Shorten(settings.Folder)}").Enabled = false;
         menu.Items.Add("Change picture folder...", null, (_, _) => ChooseFolder());
         menu.Items.Add("Open picture folder", null, (_, _) => Shell(settings.Folder));
-        menu.Items.Add(Check("Include subfolders", settings.IncludeSubfolders, () => settings.IncludeSubfolders = !settings.IncludeSubfolders));
+        menu.Items.Add(Check("Include subfolders", () => settings.IncludeSubfolders, () => settings.IncludeSubfolders = !settings.IncludeSubfolders));
 
         var fit = new ToolStripMenuItem("Fit (all monitors)");
-        Fit current = Try(Desktop.GetFit, Fit.Fill);
+        StayOpenOnChecks(fit.DropDown);
         foreach (Fit f in new[] { Fit.Fill, Fit.Fit, Fit.Stretch, Fit.Center, Fit.Tile })
-            fit.DropDownItems.Add(new ToolStripMenuItem(f.ToString(), null, (_, _) => Guard(() => Desktop.SetFit(f))) { Checked = f == current });
+            fit.DropDownItems.Add(Check(f.ToString(), () => Try(Desktop.GetFit, Fit.Fill) == f, () => Desktop.SetFit(f)));
         menu.Items.Add(fit);
         menu.Items.Add(new ToolStripSeparator());
 
-        menu.Items.Add(new ToolStripMenuItem("Start with Windows", null, (_, _) => ToggleAutoStart()) { Checked = AutoStartOn() });
+        menu.Items.Add(Check("Start with Windows", AutoStartOn, ToggleAutoStart));
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
     }
 
     ToolStripMenuItem MonitorMenu(Monitor m)
     {
         var ms = settings.For(m.Id);
-        var item = new ToolStripMenuItem(m.Label + (ms.Slideshow ? "  [slideshow]" : ""));
+        var item = new ToolStripMenuItem();
+        void ShowLabel() => item.Text = m.Label + (ms.Slideshow ? "  [slideshow]" : "");
+        ShowLabel();
+        refresh.Add(ShowLabel);
+        StayOpenOnChecks(item.DropDown);
         var d = item.DropDownItems;
 
         d.Add("Choose wallpaper...", null, (_, _) => OpenPicker(m));
@@ -99,19 +107,43 @@ sealed class TrayApp : ApplicationContext
         });
         d.Add(new ToolStripSeparator());
 
-        d.Add(Check("Slideshow", ms.Slideshow, () => { ms.Slideshow = !ms.Slideshow; due.Remove(m.Id); }));
+        d.Add(Check("Slideshow", () => ms.Slideshow, () => { ms.Slideshow = !ms.Slideshow; due.Remove(m.Id); }));
         var every = new ToolStripMenuItem("Change every");
+        StayOpenOnChecks(every.DropDown);
         foreach (var (label, minutes) in Intervals)
-            every.DropDownItems.Add(Check(label, ms.IntervalMinutes == minutes, () => { ms.IntervalMinutes = minutes; due.Remove(m.Id); }));
+            every.DropDownItems.Add(Check(label, () => ms.IntervalMinutes == minutes, () => { ms.IntervalMinutes = minutes; due.Remove(m.Id); }));
         d.Add(every);
-        d.Add(Check("Shuffle", ms.Shuffle, () => ms.Shuffle = !ms.Shuffle));
-        d.Add(Check($"Only {m.Orientation.ToString().ToLowerInvariant()} pictures (match this monitor)", ms.MatchOrientation,
+        d.Add(Check("Shuffle", () => ms.Shuffle, () => ms.Shuffle = !ms.Shuffle));
+        d.Add(Check($"Only {m.Orientation.ToString().ToLowerInvariant()} pictures (match this monitor)", () => ms.MatchOrientation,
             () => ms.MatchOrientation = !ms.MatchOrientation));
         return item;
     }
 
-    ToolStripMenuItem Check(string text, bool on, Action toggle) =>
-        new(text, null, (_, _) => { toggle(); settings.Save(); }) { Checked = on };
+    /// <summary>A menu item with a checkmark. Clicking it updates the marks and leaves the menu open.</summary>
+    ToolStripMenuItem Check(string text, Func<bool> isOn, Action toggle)
+    {
+        var item = new ToolStripMenuItem(text) { Checked = isOn(), Tag = StaysOpen };
+        item.Click += (_, _) =>
+        {
+            Guard(toggle);
+            settings.Save();
+            foreach (var update in refresh) update();
+        };
+        refresh.Add(() => item.Checked = isOn());
+        return item;
+    }
+
+    static readonly object StaysOpen = new();
+
+    /// <summary>
+    /// Windows closes the whole chain of open menus on any click. Every menu in the chain needs this,
+    /// so a checkmark in a submenu keeps its parents open too.
+    /// </summary>
+    void StayOpenOnChecks(ToolStripDropDown dropDown)
+    {
+        dropDown.ItemClicked += (_, e) => keepOpen = e.ClickedItem?.Tag == StaysOpen;
+        dropDown.Closing += (_, e) => e.Cancel = keepOpen && e.CloseReason == ToolStripDropDownCloseReason.ItemClicked;
+    }
 
     // ---- actions ----------------------------------------------------------
 

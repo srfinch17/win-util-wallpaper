@@ -47,6 +47,9 @@ And for everything at once:
 | Fit (all monitors) | Fill, Fit, Stretch, Center or Tile. Windows keeps one fit setting for all monitors |
 | Start with Windows | Run at sign-in |
 
+Items with a checkmark leave the menu open when you click them, so you can change several
+settings in one visit. Click anywhere else, or press Esc, to close it.
+
 ### The picker
 
 The picker opens on the monitor you are choosing for. Its **Show** list starts on the
